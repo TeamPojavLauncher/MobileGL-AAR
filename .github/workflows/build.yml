@@ -1,0 +1,102 @@
+name: Build MobileGL AAR
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: MobileGL branch, tag or commit to build
+        default: main
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Fetch latest MobileGL
+        env:
+          REF: ${{ inputs.ref }}
+        run: |
+          git init -q mobilegl
+          cd mobilegl
+          git remote add origin https://github.com/MobileGL-Dev/MobileGL.git
+          git fetch -q --depth=1 origin "$REF"
+          git checkout -q FETCH_HEAD
+          echo "SHA=$(git rev-parse --short=7 HEAD)" >> "$GITHUB_ENV"
+          bash scripts/ci/checkout_submodules.sh library
+          cd 3rdparty/glslang
+          python3 update_glslang_sources.py
+
+      # Versions are read from upstream so that toolchain bumps are followed.
+      - name: Read toolchain versions
+        run: |
+          cd mobilegl
+          NDK=$(grep -oP "ndkVersion\s+'\K[^']+" build.gradle)
+          AGP=$(grep -oP 'com\.android\.library"\) version "\K[^"]+' android-plugin/build.gradle.kts)
+          GRADLE=$(grep -m1 -oP 'gradle-version:\s*\K[0-9.]+' .github/workflows/apk.yml)
+          CMAKE=$(grep -A3 'externalNativeBuild' build.gradle | grep -m1 -oP 'version\s+"\K[^"]+')
+          for v in NDK AGP GRADLE CMAKE; do
+            [ -n "${!v}" ] || { echo "::error::could not read $v from MobileGL"; exit 1; }
+            echo "$v=${!v}" | tee -a "$GITHUB_ENV"
+          done
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: gradle/actions/setup-gradle@v6
+        with:
+          gradle-version: ${{ env.GRADLE }}
+
+      - name: Install NDK and CMake
+        run: |
+          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKMANAGER" --licenses >/dev/null || true
+          "$SDKMANAGER" "ndk;$NDK" "cmake;$CMAKE"
+
+      - name: Generate Gradle wrapper project
+        run: |
+          mkdir wrapper
+          cat > wrapper/settings.gradle <<'GRADLE'
+          pluginManagement {
+              repositories { google(); mavenCentral(); gradlePluginPortal() }
+          }
+          dependencyResolutionManagement {
+              repositories { google(); mavenCentral() }
+          }
+          rootProject.name = 'MobileGLAar'
+          include ':MobileGL'
+          project(':MobileGL').projectDir = file('../mobilegl')
+          GRADLE
+          cat > wrapper/build.gradle <<GRADLE
+          plugins {
+              id 'com.android.library' version '$AGP' apply false
+          }
+          GRADLE
+          cat > wrapper/gradle.properties <<'PROPS'
+          org.gradle.jvmargs=-Xmx4g -Dfile.encoding=UTF-8
+          android.useAndroidX=true
+          PROPS
+
+      - name: Build AAR
+        run: gradle -p wrapper :MobileGL:assembleRelease --no-daemon --stacktrace
+
+      - name: Package AAR
+        run: |
+          mkdir out
+          AAR="out/MobileGL-$SHA.aar"
+          cp mobilegl/build/outputs/aar/MobileGL-release.aar "$AAR"
+          # Build-only shared library; the upstream plugin APK excludes it too.
+          zip -q -d "$AAR" 'jni/*/libSPIRV-Tools-shared.so' || true
+          unzip -l "$AAR"
+          unzip -l "$AAR" | grep -q 'jni/arm64-v8a/libMobileGL\.so'
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: MobileGL-${{ env.SHA }}
+          path: out/*.aar
+          if-no-files-found: error
